@@ -130,15 +130,23 @@ function localMidnightUtcMs(localDateStr, offsetMinutes) {
 // its last-known local offset/times and which local dates it has already
 // been sent for. Mirrors the nowHHMM comparisons above exactly, just
 // solved for "when" instead of "is it now".
-function nextDailyLogAt(now, dl, notified) {
+// A "logged today" flag is only trusted for the local day it was reported on. The app re-sends it on every sync, so a
+// flag from an earlier day is stale (it would otherwise silence reminders until the next sync).
+function loggedTodayFresh(dl, summaryAtMs, now) {
+  if (!dl || !dl.loggedToday || !Number.isFinite(summaryAtMs)) return false;
+  const offset = Number.isFinite(dl.utcOffsetMinutes) ? dl.utcOffsetMinutes : 0;
+  const day = ms => new Date(ms + offset * 60000).toISOString().slice(0, 10);
+  return day(summaryAtMs) === day(now);
+}
+function nextDailyLogAt(now, dl, notified, skipToday) {
   const offset = Number.isFinite(dl.utcOffsetMinutes) ? dl.utcOffsetMinutes : 0;
   const morningMin = toMinutesOfDay(dl.morningTime || "09:00");
   const nightMin = toMinutesOfDay(dl.nightTime || "21:00");
   const today = new Date(now + offset * 60000).toISOString().slice(0, 10);
   const todayMidnightUtc = localMidnightUtcMs(today, offset);
   const pending = [];
-  if (notified.dailyLogMorning !== today) pending.push(Math.max(todayMidnightUtc + morningMin * 60000, now));
-  if (notified.dailyLogNight !== today) pending.push(Math.max(todayMidnightUtc + nightMin * 60000, now));
+  if (!skipToday && notified.dailyLogMorning !== today) pending.push(Math.max(todayMidnightUtc + morningMin * 60000, now));
+  if (!skipToday && notified.dailyLogNight !== today) pending.push(Math.max(todayMidnightUtc + nightMin * 60000, now));
   if (pending.length) return Math.min(...pending);
   const tomorrow = addDaysToDateStr(today, 1);
   return localMidnightUtcMs(tomorrow, offset) + morningMin * 60000;
@@ -171,7 +179,7 @@ function nextMonthlyReviewAt(now, notified) {
 // monthly-review — exactly how the decision logic below decides "already
 // sent or not"). null means nothing is pending at all given the data we
 // currently have for this device.
-function computeNextCheckAt(now, summary, notified) {
+function computeNextCheckAt(now, summary, notified, summaryAtMs) {
   notified = notified || {};
   const today = new Date(now).toISOString().slice(0, 10);
   const candidates = [];
@@ -187,8 +195,8 @@ function computeNextCheckAt(now, summary, notified) {
   }
 
   const dl = summary && summary.dailyLog;
-  if (dl && dl.enabled && !dl.loggedToday) {
-    candidates.push(nextDailyLogAt(now, dl, notified));
+  if (dl && dl.enabled) {
+    candidates.push(nextDailyLogAt(now, dl, notified, loggedTodayFresh(dl, summaryAtMs, now)));
   }
 
   candidates.push(nextMonthlyReviewAt(now, notified));
@@ -206,9 +214,9 @@ export default async function handler(req, res) {
   const today = todayStr();
   let checked = 0, sent = 0, removed = 0, retired = 0, locked = 0;
 
-  async function updateDueIndex(id, summary, notified) {
+  async function updateDueIndex(id, summary, notified, summaryAtMs) {
     try {
-      const next = computeNextCheckAt(now, summary, notified);
+      const next = computeNextCheckAt(now, summary, notified, summaryAtMs);
       if (next === null) await redis.zrem(DUE_KEY, id);
       else await redis.zadd(DUE_KEY, { score: next, member: id });
     } catch (e) {
@@ -253,7 +261,7 @@ export default async function handler(req, res) {
     // do — not a new trade-off).
     let dailyLogSlot = null, dailyLogLocalToday = null;
     const dailyLog = rec.summary && rec.summary.dailyLog;
-    if (dailyLog && dailyLog.enabled && !dailyLog.loggedToday) {
+    if (dailyLog && dailyLog.enabled && !loggedTodayFresh(dailyLog, Date.parse(rec.updatedAt), now)) {
       const offset = Number.isFinite(dailyLog.utcOffsetMinutes) ? dailyLog.utcOffsetMinutes : 0;
       dailyLogLocalToday = localDateStr(offset);
       const nowHHMM = localHHMM(offset);
@@ -305,7 +313,7 @@ export default async function handler(req, res) {
       // Nothing to send THIS run (e.g. the bill that made this device
       // "due" got paid since) — re-index from the current record so it
       // isn't fetched again for nothing before it's genuinely due.
-      await updateDueIndex(id, rec.summary, notified);
+      await updateDueIndex(id, rec.summary, notified, Date.parse(rec.updatedAt));
       return;
     }
 
@@ -316,7 +324,13 @@ export default async function handler(req, res) {
         body: bodyText,
         tag,
         url
-      }));
+      }), {
+        // "high" lets Android deliver straight away even while the phone is dozing overnight
+        // (the default "normal" can be held back for hours). A daily-log nudge is worthless
+        // late, so it expires after 2 hours; other alerts keep the default lifetime.
+        urgency: "high",
+        ...((tag === "dailyLogNight" || tag === "dailyLogMorning") ? { TTL: 7200 } : {})
+      });
       sent++;
       // Bills/budget stamp the shared UTC "today"; the two daily-log tags
       // stamp THIS device's own local date, so each resets at this
@@ -331,7 +345,7 @@ export default async function handler(req, res) {
       // real — clear any accumulated failCount so a one-off bad
       // patch earlier doesn't still count against it.
       await redis.set(key, { ...rec, notified: newNotified, failCount: 0 }, { keepTtl: true });
-      await updateDueIndex(id, rec.summary, newNotified);
+      await updateDueIndex(id, rec.summary, newNotified, Date.parse(rec.updatedAt));
     } catch (err) {
       // 404/410 means the browser subscription is gone (uninstalled, etc.) — clean it up immediately, same as before.
       if (err && (err.statusCode === 404 || err.statusCode === 410)) {
